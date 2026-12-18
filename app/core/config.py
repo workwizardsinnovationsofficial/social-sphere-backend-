@@ -120,12 +120,23 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:3000",
+            "http://127.0.0.1:3000",
             "http://localhost:8000",
             "http://127.0.0.1:8000",
+            "https://knora.in",
+            "https://www.knora.in",
+            "https://api.knora.in",
         ]
     )
     ALLOWED_HOSTS: list[str] = Field(
-        default_factory=lambda: ["localhost", "127.0.0.1", "testserver"]
+        default_factory=lambda: [
+            "localhost",
+            "127.0.0.1",
+            "testserver",
+            "knora.in",
+            "www.knora.in",
+            "api.knora.in",
+        ]
     )
 
     # MongoDB
@@ -691,6 +702,119 @@ class Settings(BaseSettings):
             "email": self.email_configured,
             "ai": self.ai_configured,
         }
+
+    def resolve_frontend_origin(self, request: Any | None = None) -> str:
+        """Resolve an allowlisted frontend origin from the request, falling back to FRONTEND_URL."""
+        fallback = self.FRONTEND_URL.strip().rstrip("/") or "http://localhost:3000"
+        if request is None:
+            return fallback
+
+        allowed_map = {
+            norm: norm
+            for origin in self.ALLOWED_ORIGINS
+            if (norm := extract_origin(origin)) is not None
+        }
+        headers = getattr(request, "headers", None)
+        if headers is not None:
+            backend_only_hosts = {"api.knora.in", "localhost:8000", "127.0.0.1:8000"}
+            for header_name in ("origin", "referer"):
+                candidate = extract_origin(headers.get(header_name))
+                if candidate and candidate in allowed_map:
+                    parsed_c = urlparse(candidate)
+                    if (parsed_c.netloc or "").lower() not in backend_only_hosts:
+                        return candidate
+        return fallback
+
+    def resolve_cookie_domain(self, request: Any | None = None) -> str | None:
+        """Resolve cookie domain cleanly without breaking localhost cookies."""
+        if self.COOKIE_DOMAIN:
+            return self.COOKIE_DOMAIN
+        if request is None:
+            return None
+        _, _, hostname = extract_request_host_info(request)
+        if hostname and (hostname == "knora.in" or hostname.endswith(".knora.in")):
+            return ".knora.in"
+        return None
+
+    def resolve_oauth_redirect_uri(
+        self,
+        *,
+        default_uri: str,
+        callback_path: str,
+        request: Any | None = None,
+    ) -> str:
+        """Resolve OAuth callback URL cleanly across localhost dev and https://api.knora.in."""
+        if self.is_test or request is None:
+            return default_uri
+
+        _, netloc, hostname = extract_request_host_info(request)
+        if not hostname:
+            return default_uri
+
+        allowed_hosts = {h.lower() for h in self.ALLOWED_HOSTS if h}
+        if "*" not in allowed_hosts and hostname not in allowed_hosts:
+            return default_uri
+
+        clean_path = callback_path if callback_path.startswith("/") else f"/{callback_path}"
+        if hostname in ("localhost", "127.0.0.1"):
+            parsed_def = urlparse(default_uri) if default_uri else None
+            def_host = (parsed_def.hostname or "").lower() if parsed_def else ""
+            known_local_or_prod = {"", "localhost", "127.0.0.1", "api.knora.in", "knora.in", "www.knora.in"}
+            if def_host not in known_local_or_prod:
+                return default_uri
+            port = netloc.split(":", 1)[1] if netloc and ":" in netloc else "8000"
+            return f"http://localhost:{port}{clean_path}"
+
+        if hostname in ("api.knora.in", "knora.in", "www.knora.in"):
+            return f"https://api.knora.in{clean_path}"
+
+        return default_uri
+
+
+def extract_origin(raw: str | None) -> str | None:
+    """Extract normalized scheme://netloc origin from a URL or Origin header."""
+    if not raw or not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    parsed = urlparse(stripped)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def extract_request_host_info(request: Any | None) -> tuple[str | None, str | None, str | None]:
+    """Return (scheme, netloc, lowercase_hostname) honoring X-Forwarded-* headers."""
+    if request is None:
+        return None, None, None
+    headers = getattr(request, "headers", None)
+    url = getattr(request, "url", None)
+
+    raw_proto = (headers.get("x-forwarded-proto") if headers else None) or ""
+    scheme = raw_proto.split(",")[0].strip().lower() if raw_proto.strip() else None
+    if not scheme and url is not None and getattr(url, "scheme", None):
+        scheme = str(url.scheme).lower()
+
+    raw_fwd_host = (headers.get("x-forwarded-host") if headers else None) or ""
+    raw_host_hdr = (headers.get("host") if headers else None) or ""
+    netloc = (
+        raw_fwd_host.split(",")[0].strip().lower()
+        if raw_fwd_host.strip()
+        else (
+            raw_host_hdr.split(",")[0].strip().lower()
+            if raw_host_hdr.strip()
+            else (str(url.netloc).lower() if url is not None and getattr(url, "netloc", None) else None)
+        )
+    )
+    hostname = netloc.split(":", 1)[0].lower() if netloc else None
+    return scheme, netloc, hostname
+
+
+def is_https_request(request: Any | None) -> bool:
+    """Return True if the request arrived over HTTPS directly or via reverse proxy."""
+    scheme, _, _ = extract_request_host_info(request)
+    return scheme == "https"
 
 
 @lru_cache(maxsize=1)

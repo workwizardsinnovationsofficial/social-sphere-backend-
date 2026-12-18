@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, extract_origin, get_settings
 from app.core.constants import PLATFORM_CAPABILITIES
 from app.core.exceptions import AppException, NotFoundException, ValidationException
 from app.core.permissions import assert_resource_owner
@@ -45,18 +45,26 @@ async def _start_provider_oauth(
 ) -> dict[str, Any]:
     service = OAuthConnectionService(db, redis_mgr, settings)
     session_id = getattr(request.state, "session_id", "")
+    frontend_origin = settings.resolve_frontend_origin(request)
+    redirect_uri = settings.resolve_oauth_redirect_uri(
+        default_uri=service._get_callback_url(provider),
+        callback_path=f"{settings.API_PREFIX}/connections/{provider.value}/callback",
+        request=request,
+    )
     auth_url = await service.initiate_connection(
         user_id=user["_id"],
         session_id=session_id,
         provider=provider,
         redirect_path=redirect_path,
         redirect_to_frontend=redirect_to_frontend,
+        frontend_origin=frontend_origin,
+        redirect_uri_override=redirect_uri,
     )
     return ok_response(
         {
             "authorization_url": auth_url,
             "provider": provider.value,
-            "redirect_uri": service._get_callback_url(provider),
+            "redirect_uri": redirect_uri,
         },
         message=f"{provider.value.title()} authorization URL generated.",
         request=request,
@@ -76,8 +84,17 @@ async def _handle_provider_callback(
     settings: Settings,
 ) -> Any:
     service = OAuthConnectionService(db, redis_mgr, settings)
-    peeked_redirect, peeked_path = await service.peek_connection_redirect(state)
+    peeked_redirect, peeked_path, peeked_origin = await service.peek_connection_context(state)
     should_redirect_frontend = redirect_to_frontend or peeked_redirect
+    allowed_origins = {
+        norm for o in settings.ALLOWED_ORIGINS if (norm := extract_origin(o)) is not None
+    }
+    norm_peeked = extract_origin(peeked_origin)
+    frontend_base = (
+        norm_peeked
+        if norm_peeked and norm_peeked in allowed_origins
+        else settings.resolve_frontend_origin(request)
+    )
     try:
         result = await service.handle_callback(
             provider=provider,
@@ -94,7 +111,7 @@ async def _handle_provider_callback(
                     "error": exc.message,
                 }
             )
-            err_target = f"{settings.FRONTEND_URL.rstrip('/')}{peeked_path}?{err_params}"
+            err_target = f"{frontend_base}{peeked_path}?{err_params}"
             return RedirectResponse(url=err_target, status_code=302)
         raise
 
@@ -106,7 +123,7 @@ async def _handle_provider_callback(
         }
         if result.get("selection_token"):
             params["selection_token"] = str(result["selection_token"])
-        target = f"{settings.FRONTEND_URL.rstrip('/')}{result['redirect_path']}?{urlencode(params)}"
+        target = f"{frontend_base}{result['redirect_path']}?{urlencode(params)}"
         return RedirectResponse(url=target, status_code=302)
 
     return ok_response(result, message="Social OAuth callback processed.", request=request)
@@ -1042,6 +1059,12 @@ async def reconnect_connection(
     service = OAuthConnectionService(db, redis_mgr, settings)
     account = await service.get_connection(user["_id"], account_id)
     session_id = getattr(request.state, "session_id", "")
+    frontend_origin = settings.resolve_frontend_origin(request)
+    redirect_uri = settings.resolve_oauth_redirect_uri(
+        default_uri=service._get_callback_url(account.platform),
+        callback_path=f"{settings.API_PREFIX}/connections/{account.platform.value}/callback",
+        request=request,
+    )
     auth_url = await service.initiate_connection(
         user_id=user["_id"],
         session_id=session_id,
@@ -1049,6 +1072,8 @@ async def reconnect_connection(
         redirect_path=payload.redirect_path if payload else None,
         redirect_to_frontend=bool(payload.redirect_to_frontend) if payload else False,
         reconnect_account_id=account.id,
+        frontend_origin=frontend_origin,
+        redirect_uri_override=redirect_uri,
     )
     return ok_response(
         {"authorization_url": auth_url, "provider": account.platform.value},

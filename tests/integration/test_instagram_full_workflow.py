@@ -102,7 +102,7 @@ async def _seed_media_doc(
     now = utc_now()
     uid = to_object_id(user_id)
     ext = ".mp4" if media_type == MediaType.VIDEO else ".jpg"
-    doc = {
+    doc: dict[str, Any] = {
         "user_id": uid,
         "folder_id": None,
         "filename": filename,
@@ -1047,7 +1047,9 @@ async def test_instagram_image_transform_crop_rotate_alpha_and_non_destructive_o
         with Image.open(io.BytesIO(r2_store[proc_key])) as proc_img:
             assert proc_img.mode == "RGB"
             # Corner pixel was transparent -> must be composited onto near-white, not black
-            r_px, g_px, b_px = proc_img.getpixel((5, 5))
+            px = proc_img.getpixel((5, 5))
+            assert isinstance(px, tuple) and len(px) >= 3
+            r_px, g_px, b_px = px[0], px[1], px[2]
             assert r_px >= 245 and g_px >= 245 and b_px >= 245
 
         # Invalid crop rejected

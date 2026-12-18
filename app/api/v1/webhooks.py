@@ -12,6 +12,7 @@ from app.core.config import Settings, get_settings
 from app.core.constants import ErrorCode
 from app.core.database import Collections
 from app.core.exceptions import UnauthorizedException
+from app.core.logging import get_logger
 from app.core.redis import RedisManager
 from app.dependencies import get_db, get_redis
 from app.enums.post import PublicationStatus
@@ -21,6 +22,8 @@ from app.integrations.whatsapp.adapter import mask_phone_number
 from app.repositories.misc_repository import WebhookEventRepository
 from app.schemas.common import ok_response
 from app.utils.time import utc_now
+
+logger = get_logger(__name__)
 
 _WA_STATUS_RANK = {
     "queued": 0,
@@ -145,8 +148,8 @@ async def meta_webhook_receive(
                                     ex=86400,
                                 )
                                 inbound_windows_updated += 1
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.debug("whatsapp_window_cache_failed", error=str(exc))
 
                 for status_item in value.get("statuses", []) or []:
                     wamid = status_item.get("id")
@@ -322,8 +325,8 @@ async def telegram_webhook_receive(
                     await r_client.lpush(cache_key, text[:512])
                     await r_client.ltrim(cache_key, 0, 24)
                     await r_client.expire(cache_key, 600)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("telegram_verify_msg_cache_failed", error=str(exc))
                 messages_processed += 1
 
             if msg_key in ("edited_channel_post", "edited_message") and chat_id and msg.get("message_id"):

@@ -16,7 +16,13 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from redis.exceptions import RedisError
 
-from app.core.config import Settings, get_settings, is_placeholder_value, validate_redirect_uri
+from app.core.config import (
+    Settings,
+    get_settings,
+    is_https_request,
+    is_placeholder_value,
+    validate_redirect_uri,
+)
 from app.core.constants import ErrorCode
 from app.core.database import Collections, to_object_id
 from app.core.exceptions import (
@@ -1591,8 +1597,13 @@ class AuthService:
         user: dict[str, Any],
         session_id: str,
         browser_bind_token: str | None = None,
+        frontend_origin: str | None = None,
+        redirect_uri_override: str | None = None,
     ) -> str:
-        cfg = self._get_login_oauth_config(AuthProvider.GOOGLE)
+        cfg = self._get_login_oauth_config(
+            AuthProvider.GOOGLE,
+            redirect_uri_override=redirect_uri_override,
+        )
         state = generate_opaque_token(32)
         code_verifier, code_challenge = generate_pkce_pair()
         nonce = generate_opaque_token(24)
@@ -1606,6 +1617,7 @@ class AuthService:
             "session_id": session_id,
             "redirect_uri": cfg["redirect_uri"],
             "redirect_to_frontend": True,
+            "frontend_origin": frontend_origin,
         }
         if browser_bind_token:
             state_dict["browser_bind_hash"] = hash_token(browser_bind_token)
@@ -1692,13 +1704,18 @@ class AuthService:
 
     # ---------------- Website Social Login OAuth ----------------
 
-    def _get_login_oauth_config(self, provider: AuthProvider) -> dict[str, Any]:
+    def _get_login_oauth_config(
+        self,
+        provider: AuthProvider,
+        *,
+        redirect_uri_override: str | None = None,
+    ) -> dict[str, Any]:
         meta_ver = self.settings.META_GRAPH_VERSION
-        default_callback = (
+        default_callback = redirect_uri_override or (
             f"{self.settings.BACKEND_URL.rstrip('/')}{self.settings.API_PREFIX}"
             f"/auth/oauth/{provider.value}/callback"
         )
-        google_callback = self.settings.GOOGLE_REDIRECT_URI or (
+        google_callback = redirect_uri_override or self.settings.GOOGLE_REDIRECT_URI or (
             f"{self.settings.BACKEND_URL.rstrip('/')}{self.settings.API_PREFIX}/auth/google/callback"
         )
 
@@ -1778,8 +1795,13 @@ class AuthService:
         *,
         browser_bind_token: str | None = None,
         redirect_to_frontend: bool = False,
+        frontend_origin: str | None = None,
+        redirect_uri_override: str | None = None,
     ) -> str:
-        cfg = self._get_login_oauth_config(provider)
+        cfg = self._get_login_oauth_config(
+            provider,
+            redirect_uri_override=redirect_uri_override,
+        )
         state = generate_opaque_token(32)
         code_verifier, code_challenge = generate_pkce_pair()
         nonce = generate_opaque_token(24) if cfg.get("use_nonce") else None
@@ -1791,6 +1813,7 @@ class AuthService:
             "operation": "website_login",
             "redirect_uri": cfg["redirect_uri"],
             "redirect_to_frontend": redirect_to_frontend,
+            "frontend_origin": frontend_origin,
         }
         if browser_bind_token:
             state_dict["browser_bind_hash"] = hash_token(browser_bind_token)
@@ -1821,21 +1844,27 @@ class AuthService:
             params["prompt"] = str(cfg["prompt"])
         return f"{cfg['authorize_url']}?{urlencode(params)}"
 
-    async def peek_social_login_redirect(self, state: str | None) -> bool:
-        """Inspect OAuth state redirect preference without consuming the single-use state."""
+    async def peek_social_login_context(self, state: str | None) -> tuple[bool, str | None]:
+        """Inspect OAuth state redirect preference and validated frontend origin without consuming state."""
         if not state:
-            return False
+            return False, None
         try:
             raw_state = await self.redis_mgr.get_async_client().get(f"oauth:login:{state}")
         except RedisError:
-            return False
+            return False, None
         if not raw_state:
-            return False
+            return False, None
         try:
             parsed = json.loads(raw_state)
         except (TypeError, ValueError):
-            return False
-        return bool(parsed.get("redirect_to_frontend", False))
+            return False, None
+        origin = parsed.get("frontend_origin")
+        return bool(parsed.get("redirect_to_frontend", False)), (str(origin) if origin else None)
+
+    async def peek_social_login_redirect(self, state: str | None) -> bool:
+        """Inspect OAuth state redirect preference without consuming the single-use state."""
+        redirect_flag, _ = await self.peek_social_login_context(state)
+        return redirect_flag
 
     @staticmethod
     def _verify_google_id_token_sync(
@@ -2359,15 +2388,19 @@ class AuthService:
         assert updated is not None
         return _user_doc_to_public(updated)
 
-    def set_auth_cookies(self, response: Any, result: AuthSessionResult) -> None:
+    def set_auth_cookies(
+        self, response: Any, result: AuthSessionResult, *, request: Any | None = None
+    ) -> None:
+        secure_flag = bool(self.settings.COOKIE_SECURE or is_https_request(request))
+        cookie_domain = self.settings.resolve_cookie_domain(request)
         if result.access_token:
             response.set_cookie(
                 key=self.settings.ACCESS_COOKIE_NAME,
                 value=result.access_token,
                 httponly=True,
-                secure=self.settings.COOKIE_SECURE,
+                secure=secure_flag,
                 samesite=self.settings.COOKIE_SAMESITE,
-                domain=self.settings.COOKIE_DOMAIN,
+                domain=cookie_domain,
                 max_age=self.settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
                 path="/",
             )
@@ -2376,9 +2409,9 @@ class AuthService:
                 key=self.settings.REFRESH_COOKIE_NAME,
                 value=result.refresh_token,
                 httponly=True,
-                secure=self.settings.COOKIE_SECURE,
+                secure=secure_flag,
                 samesite=self.settings.COOKIE_SAMESITE,
-                domain=self.settings.COOKIE_DOMAIN,
+                domain=cookie_domain,
                 max_age=self.settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
                 path=f"{self.settings.API_PREFIX}/auth",
             )
@@ -2387,22 +2420,20 @@ class AuthService:
                 key=self.settings.CSRF_COOKIE_NAME,
                 value=result.csrf_token,
                 httponly=False,
-                secure=self.settings.COOKIE_SECURE,
+                secure=secure_flag,
                 samesite=self.settings.COOKIE_SAMESITE,
-                domain=self.settings.COOKIE_DOMAIN,
+                domain=cookie_domain,
                 max_age=self.settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
                 path="/",
             )
 
-    def clear_auth_cookies(self, response: Any) -> None:
-        response.delete_cookie(
-            self.settings.ACCESS_COOKIE_NAME, domain=self.settings.COOKIE_DOMAIN, path="/"
-        )
-        response.delete_cookie(
-            self.settings.REFRESH_COOKIE_NAME,
-            domain=self.settings.COOKIE_DOMAIN,
-            path=f"{self.settings.API_PREFIX}/auth",
-        )
-        response.delete_cookie(
-            self.settings.CSRF_COOKIE_NAME, domain=self.settings.COOKIE_DOMAIN, path="/"
-        )
+    def clear_auth_cookies(self, response: Any, *, request: Any | None = None) -> None:
+        cookie_domain = self.settings.resolve_cookie_domain(request)
+        for dom in dict.fromkeys([cookie_domain, None]):
+            response.delete_cookie(self.settings.ACCESS_COOKIE_NAME, domain=dom, path="/")
+            response.delete_cookie(
+                self.settings.REFRESH_COOKIE_NAME,
+                domain=dom,
+                path=f"{self.settings.API_PREFIX}/auth",
+            )
+            response.delete_cookie(self.settings.CSRF_COOKIE_NAME, domain=dom, path="/")

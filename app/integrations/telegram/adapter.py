@@ -195,7 +195,7 @@ class TelegramAdapter(BaseSocialAdapter):
             for tag in ("b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "blockquote"):
                 escaped = re.sub(
                     rf"&lt;({tag})&gt;(.*?)&lt;/\1&gt;",
-                    rf"<\1>\2</\1>",
+                    r"<\1>\2</\1>",
                     escaped,
                     flags=re.IGNORECASE | re.DOTALL,
                 )

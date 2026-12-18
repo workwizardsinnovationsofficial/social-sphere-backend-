@@ -8,7 +8,10 @@ from httpx import ASGITransport, AsyncClient
 
 # Force isolated test environment BEFORE importing app modules
 os.environ["APP_ENV"] = "test"
-os.environ["ALLOWED_HOSTS"] = '["localhost","127.0.0.1","testserver"]'
+os.environ["FRONTEND_URL"] = "http://localhost:3000"
+os.environ["BACKEND_URL"] = "http://localhost:8000"
+os.environ["ALLOWED_ORIGINS"] = '["http://localhost:3000","http://127.0.0.1:3000","http://localhost:8000","http://127.0.0.1:8000","https://knora.in","https://www.knora.in","https://api.knora.in"]'
+os.environ["ALLOWED_HOSTS"] = '["localhost","127.0.0.1","testserver","knora.in","www.knora.in","api.knora.in"]'
 os.environ["MONGODB_TEST_DATABASE"] = "socialhub_test"
 os.environ["REDIS_URL"] = "redis://127.0.0.1:6379/15"
 os.environ["CELERY_BROKER_URL"] = "redis://127.0.0.1:6379/14"

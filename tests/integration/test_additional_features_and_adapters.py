@@ -249,6 +249,7 @@ def test_social_adapter_contracts_and_unsupported_operations() -> None:
     )
     assert res_wa.success is False
     assert res_wa.error_code == "UNSUPPORTED_OPERATION"
+    assert res_wa.manual_share_data is not None
     assert "wa.me" in res_wa.manual_share_data["whatsapp_share_url"]
 
     # Instagram rejects text-only

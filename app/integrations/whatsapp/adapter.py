@@ -6,6 +6,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from app.core.constants import ErrorCode
 from app.core.exceptions import ExternalProviderException
+from app.core.logging import get_logger
 from app.enums.media import MediaType
 from app.enums.social import AccountType, SocialPlatform
 from app.integrations.base import (
@@ -21,6 +22,8 @@ from app.integrations.meta_common import (
     parse_meta_graph_error,
 )
 from app.utils.time import utc_now
+
+logger = get_logger(__name__)
 
 _E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -459,8 +462,8 @@ class WhatsAppAdapter(BaseSocialAdapter):
                     if wa_media_id:
                         uploaded.append({**item, "whatsapp_media_id": str(wa_media_id)})
                         continue
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("whatsapp_media_preupload_skipped", error=str(exc))
             uploaded.append(item)
         return uploaded
 

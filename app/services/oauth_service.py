@@ -290,6 +290,8 @@ class OAuthConnectionService:
         redirect_path: str | None = None,
         redirect_to_frontend: bool = False,
         reconnect_account_id: str | None = None,
+        frontend_origin: str | None = None,
+        redirect_uri_override: str | None = None,
     ) -> str:
         adapter = get_social_adapter(provider, settings=self.settings)
         adapter.ensure_configured()
@@ -297,7 +299,7 @@ class OAuthConnectionService:
         safe_redirect = _validate_safe_redirect_path(redirect_path)
         state = generate_opaque_token(32)
         code_verifier, code_challenge = generate_pkce_pair()
-        callback_url = self._get_callback_url(provider)
+        callback_url = redirect_uri_override or self._get_callback_url(provider)
 
         payload = {
             "user_id": str(user_id),
@@ -308,6 +310,8 @@ class OAuthConnectionService:
             "code_verifier": code_verifier,
             "redirect_path": safe_redirect,
             "redirect_to_frontend": redirect_to_frontend,
+            "redirect_uri": callback_url,
+            "frontend_origin": frontend_origin,
         }
         await self.redis_mgr.get_async_client().set(
             f"oauth:connect:{state}", json.dumps(payload), ex=600
@@ -326,20 +330,28 @@ class OAuthConnectionService:
             code_challenge=code_challenge,
         )
 
-    async def peek_connection_redirect(self, state: str | None) -> tuple[bool, str]:
-        """Inspect OAuth connect state without consuming it to preserve frontend error redirects."""
+    async def peek_connection_context(self, state: str | None) -> tuple[bool, str, str | None]:
+        """Inspect OAuth connect state redirect preference, path, and frontend origin without consuming it."""
         if not state:
-            return False, "/connections"
+            return False, "/connections", None
         try:
             raw = await self.redis_mgr.get_async_client().get(f"oauth:connect:{state}")
             if not raw:
-                return False, "/connections"
+                return False, "/connections", None
             data = json.loads(raw)
-            return bool(data.get("redirect_to_frontend")), str(
-                data.get("redirect_path") or "/connections"
+            origin = data.get("frontend_origin")
+            return (
+                bool(data.get("redirect_to_frontend")),
+                str(data.get("redirect_path") or "/connections"),
+                str(origin) if origin else None,
             )
         except Exception:
-            return False, "/connections"
+            return False, "/connections", None
+
+    async def peek_connection_redirect(self, state: str | None) -> tuple[bool, str]:
+        """Inspect OAuth connect state without consuming it to preserve frontend error redirects."""
+        redirect_flag, path, _ = await self.peek_connection_context(state)
+        return redirect_flag, path
 
     async def handle_callback(
         self,
@@ -392,7 +404,7 @@ class OAuthConnectionService:
 
         user_id = to_object_id(state_data["user_id"], field_name="user_id")
         adapter = get_social_adapter(provider, settings=self.settings)
-        callback_url = self._get_callback_url(provider)
+        callback_url = str(state_data.get("redirect_uri") or self._get_callback_url(provider))
         bundle = await adapter.exchange_authorization_code(
             code=code,
             redirect_uri=callback_url,
@@ -973,8 +985,8 @@ class OAuthConnectionService:
                         v.decode("utf-8", errors="ignore") if isinstance(v, bytes) else str(v)
                         for v in vals
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("telegram_cached_verify_lookup_failed", error=str(exc))
 
         candidate = await adapter.verify_and_inspect_destination(
             chat_id=normalized,

@@ -504,6 +504,7 @@ async def test_whatsapp_connect_templates_publish_webhook_history_and_insights(
     )
     assert fail_wh.status_code == 200
     updated_job = await db[Collections.PUBLISH_JOBS].find_one({"_id": to_object_id(pub_item["id"])})
+    assert updated_job is not None
     assert updated_job["whatsapp_message_status"] == "failed"
     assert "Recipient unavailable" in (updated_job.get("whatsapp_error_reason") or "")
 
@@ -749,6 +750,7 @@ async def test_telegram_connection_webhook_album_publish_reactions_and_deletion(
         assert demote.status_code == 200
     db = get_db_manager().get_async_db()
     updated_tg_acct = await db[Collections.SOCIAL_ACCOUNTS].find_one({"_id": to_object_id(acct["id"])})
+    assert updated_tg_acct is not None
     assert updated_tg_acct["status"] == ConnectionStatus.ERROR.value
 
 

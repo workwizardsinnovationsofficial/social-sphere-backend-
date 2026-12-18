@@ -6,7 +6,13 @@ from fastapi.responses import RedirectResponse
 from pydantic import EmailStr
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.core.config import Settings, get_settings
+from app.core.config import (
+    Settings,
+    extract_origin,
+    extract_request_host_info,
+    get_settings,
+    is_https_request,
+)
 from app.core.constants import ErrorCode
 from app.core.exceptions import AppException, UnauthorizedException
 from app.core.redis import RedisManager
@@ -89,7 +95,7 @@ async def register(
         ip_address=_client_ip(request),
         user_agent=request.headers.get("User-Agent"),
     )
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Account created successfully. Please verify your email to unlock all features.",
@@ -158,7 +164,7 @@ async def login(
         user_agent=request.headers.get("User-Agent"),
     )
     if result.requires_2fa:
-        service.clear_auth_cookies(response)
+        service.clear_auth_cookies(response, request=request)
         return {
             "success": True,
             "requires_2fa": True,
@@ -169,7 +175,7 @@ async def login(
             "request_id": get_request_id(request),
         }
 
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Logged in successfully.",
@@ -211,7 +217,7 @@ async def verify_2fa_login(
         ip_address=_client_ip(request),
         user_agent=request.headers.get("User-Agent"),
     )
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Two-Step Verification complete. Signed in successfully.",
@@ -450,7 +456,7 @@ async def logout(
     service = AuthService(db, redis_mgr, settings)
     session_id = getattr(request.state, "session_id", "")
     await service.logout(user["_id"], session_id)
-    service.clear_auth_cookies(response)
+    service.clear_auth_cookies(response, request=request)
     return ok_response(None, message="Logged out successfully.", request=request)
 
 
@@ -465,7 +471,7 @@ async def logout_all(
 ) -> dict[str, Any]:
     service = AuthService(db, redis_mgr, settings)
     revoked_count = await service.logout_all(user["_id"])
-    service.clear_auth_cookies(response)
+    service.clear_auth_cookies(response, request=request)
     return ok_response(
         {"revoked_sessions": revoked_count},
         message="Logged out from all devices.",
@@ -505,7 +511,7 @@ async def refresh_tokens(
 
     service = AuthService(db, redis_mgr, settings)
     result = await service.refresh_session(raw_refresh, ip_address=_client_ip(request))
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Session refreshed successfully.",
@@ -618,8 +624,10 @@ async def _has_active_session(
         return False
 
 
-def _verification_redirect_url(*, settings: Settings, authenticated: bool) -> str:
-    base = settings.FRONTEND_URL.strip().rstrip("/")
+def _verification_redirect_url(
+    *, settings: Settings, authenticated: bool, request: Request | None = None
+) -> str:
+    base = settings.resolve_frontend_origin(request)
     target_path = "/dashboard" if authenticated else "/login"
     return f"{base}{target_path}?verified=true"
 
@@ -652,7 +660,7 @@ async def verify_email_get(
     settings: Settings = Depends(get_settings),
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
-    base = settings.FRONTEND_URL.strip().rstrip("/")
+    base = settings.resolve_frontend_origin(request)
     try:
         user_public = await service.verify_email(token)
     except UnauthorizedException as exc:
@@ -662,7 +670,9 @@ async def verify_email_get(
         raise
 
     is_logged_in = await _has_active_session(request, db, settings)
-    redirect_url = _verification_redirect_url(settings=settings, authenticated=is_logged_in)
+    redirect_url = _verification_redirect_url(
+        settings=settings, authenticated=is_logged_in, request=request
+    )
     if redirect:
         return RedirectResponse(url=redirect_url, status_code=302)
     return ok_response(
@@ -912,42 +922,64 @@ _OAUTH_BIND_COOKIE = "sh_oauth_bind"
 
 def _can_bind_oauth_browser_cookie(request: Request, redirect_uri: str) -> bool:
     callback_host = urlparse(redirect_uri).hostname
-    req_host = request.url.hostname
+    _, _, req_host = extract_request_host_info(request)
     return bool(callback_host and req_host and callback_host.lower() == req_host.lower())
 
 
-def _set_oauth_bind_cookie(response: Response, bind_token: str, settings: Settings) -> None:
+def _set_oauth_bind_cookie(
+    response: Response, bind_token: str, settings: Settings, request: Request | None = None
+) -> None:
     response.set_cookie(
         key=_OAUTH_BIND_COOKIE,
         value=bind_token,
         httponly=True,
-        secure=settings.COOKIE_SECURE,
+        secure=bool(settings.COOKIE_SECURE or is_https_request(request)),
         samesite="lax",
-        domain=settings.COOKIE_DOMAIN,
+        domain=settings.resolve_cookie_domain(request),
         max_age=600,
         path=f"{settings.API_PREFIX}/auth",
     )
 
 
-def _clear_oauth_bind_cookie(response: Response, settings: Settings) -> None:
-    response.delete_cookie(
-        key=_OAUTH_BIND_COOKIE,
-        domain=settings.COOKIE_DOMAIN,
-        path=f"{settings.API_PREFIX}/auth",
-    )
+def _clear_oauth_bind_cookie(
+    response: Response, settings: Settings, request: Request | None = None
+) -> None:
+    for dom in dict.fromkeys([settings.resolve_cookie_domain(request), None]):
+        response.delete_cookie(
+            key=_OAUTH_BIND_COOKIE,
+            domain=dom,
+            path=f"{settings.API_PREFIX}/auth",
+        )
+
+
+def _resolve_allowlisted_frontend_base(
+    settings: Settings, frontend_origin: str | None = None, request: Request | None = None
+) -> str:
+    if frontend_origin:
+        norm = extract_origin(frontend_origin)
+        allowed = {
+            a_norm for o in settings.ALLOWED_ORIGINS if (a_norm := extract_origin(o)) is not None
+        }
+        if norm and norm in allowed:
+            return norm
+    return settings.resolve_frontend_origin(request)
 
 
 def _frontend_oauth_success_redirect(
     service: AuthService,
     result: AuthSessionResult,
     settings: Settings,
+    *,
+    frontend_origin: str | None = None,
+    request: Request | None = None,
 ) -> RedirectResponse:
     """Build strict allowlisted frontend redirect after browser OAuth login or 2FA/reauth."""
+    frontend_base = _resolve_allowlisted_frontend_base(settings, frontend_origin, request)
     if result.reauth_token:
         qs = urlencode({"status": "reauth_success", "reauth_token": result.reauth_token})
-        target = f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback?{qs}"
+        target = f"{frontend_base}/auth/callback?{qs}"
         redirect_resp = RedirectResponse(url=target, status_code=302)
-        _clear_oauth_bind_cookie(redirect_resp, settings)
+        _clear_oauth_bind_cookie(redirect_resp, settings, request)
         return redirect_resp
 
     if result.requires_2fa:
@@ -960,29 +992,33 @@ def _frontend_oauth_success_redirect(
                 "masked_email": result.masked_email or "",
             }
         )
-        target = f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback?{qs}"
+        target = f"{frontend_base}/auth/callback?{qs}"
         redirect_resp = RedirectResponse(url=target, status_code=302)
-        _clear_oauth_bind_cookie(redirect_resp, settings)
-        service.clear_auth_cookies(redirect_resp)
+        _clear_oauth_bind_cookie(redirect_resp, settings, request)
+        service.clear_auth_cookies(redirect_resp, request=request)
         return redirect_resp
 
     qs = urlencode({"status": "success", "verified": str(result.is_verified).lower()})
-    target = f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback?{qs}"
+    target = f"{frontend_base}/auth/callback?{qs}"
     redirect_resp = RedirectResponse(url=target, status_code=302)
-    _clear_oauth_bind_cookie(redirect_resp, settings)
-    service.set_auth_cookies(redirect_resp, result)
+    _clear_oauth_bind_cookie(redirect_resp, settings, request)
+    service.set_auth_cookies(redirect_resp, result, request=request)
     return redirect_resp
 
 
 def _frontend_oauth_error_redirect(
     message: str,
     settings: Settings,
+    *,
+    frontend_origin: str | None = None,
+    request: Request | None = None,
 ) -> RedirectResponse:
     """Build strict allowlisted frontend error redirect for browser OAuth login."""
+    frontend_base = _resolve_allowlisted_frontend_base(settings, frontend_origin, request)
     qs = urlencode({"error": message})
-    target = f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback?{qs}"
+    target = f"{frontend_base}/auth/callback?{qs}"
     redirect_resp = RedirectResponse(url=target, status_code=302)
-    _clear_oauth_bind_cookie(redirect_resp, settings)
+    _clear_oauth_bind_cookie(redirect_resp, settings, request)
     return redirect_resp
 
 
@@ -1007,10 +1043,21 @@ async def oauth_login_start(
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
     effective_frontend_redirect = bool(redirect_to_frontend)
-    callback_uri = (
+    frontend_origin = settings.resolve_frontend_origin(request)
+    default_cb = (
         settings.GOOGLE_REDIRECT_URI
         if provider == AuthProvider.GOOGLE
         else f"{settings.BACKEND_URL.rstrip('/')}{settings.API_PREFIX}/auth/oauth/{provider.value}/callback"
+    )
+    cb_path = (
+        f"{settings.API_PREFIX}/auth/google/callback"
+        if provider == AuthProvider.GOOGLE
+        else f"{settings.API_PREFIX}/auth/oauth/{provider.value}/callback"
+    )
+    callback_uri = settings.resolve_oauth_redirect_uri(
+        default_uri=default_cb,
+        callback_path=cb_path,
+        request=request,
     )
     if redirect and _can_bind_oauth_browser_cookie(request, callback_uri):
         bind_token = generate_opaque_token(24)
@@ -1019,23 +1066,31 @@ async def oauth_login_start(
                 provider,
                 browser_bind_token=bind_token,
                 redirect_to_frontend=effective_frontend_redirect,
+                frontend_origin=frontend_origin,
+                redirect_uri_override=callback_uri,
             )
         except AppException as exc:
             if effective_frontend_redirect:
-                return _frontend_oauth_error_redirect(exc.message, settings)
+                return _frontend_oauth_error_redirect(
+                    exc.message, settings, frontend_origin=frontend_origin, request=request
+                )
             raise
         redirect_resp = RedirectResponse(url=auth_url, status_code=302)
-        _set_oauth_bind_cookie(redirect_resp, bind_token, settings)
+        _set_oauth_bind_cookie(redirect_resp, bind_token, settings, request)
         return redirect_resp
 
     try:
         auth_url = await service.initiate_social_login(
             provider,
             redirect_to_frontend=effective_frontend_redirect,
+            frontend_origin=frontend_origin,
+            redirect_uri_override=callback_uri,
         )
     except AppException as exc:
         if redirect and effective_frontend_redirect:
-            return _frontend_oauth_error_redirect(exc.message, settings)
+            return _frontend_oauth_error_redirect(
+                exc.message, settings, frontend_origin=frontend_origin, request=request
+            )
         raise
     if redirect:
         return RedirectResponse(url=auth_url, status_code=302)
@@ -1060,7 +1115,8 @@ async def oauth_login_callback(
     settings: Settings = Depends(get_settings),
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
-    should_redirect_frontend = redirect_to_frontend or await service.peek_social_login_redirect(state)
+    peeked_redirect, peeked_origin = await service.peek_social_login_context(state)
+    should_redirect_frontend = redirect_to_frontend or peeked_redirect
     try:
         result = await service.handle_social_login_callback(
             provider=provider,
@@ -1077,15 +1133,19 @@ async def oauth_login_callback(
             or bool(error)
             or bool(request.cookies.get(_OAUTH_BIND_COOKIE))
         ):
-            return _frontend_oauth_error_redirect(exc.message, settings)
+            return _frontend_oauth_error_redirect(
+                exc.message, settings, frontend_origin=peeked_origin, request=request
+            )
         raise
 
     if should_redirect_frontend:
-        return _frontend_oauth_success_redirect(service, result, settings)
+        return _frontend_oauth_success_redirect(
+            service, result, settings, frontend_origin=peeked_origin, request=request
+        )
 
-    _clear_oauth_bind_cookie(response, settings)
+    _clear_oauth_bind_cookie(response, settings, request)
     if result.requires_2fa:
-        service.clear_auth_cookies(response)
+        service.clear_auth_cookies(response, request=request)
         return {
             "success": True,
             "requires_2fa": True,
@@ -1096,7 +1156,7 @@ async def oauth_login_callback(
             "request_id": get_request_id(request),
         }
 
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Social authentication completed.",
@@ -1144,30 +1204,44 @@ async def google_login_start(
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
     effective_frontend_redirect = bool(redirect_to_frontend)
-    if redirect and _can_bind_oauth_browser_cookie(request, settings.GOOGLE_REDIRECT_URI):
+    frontend_origin = settings.resolve_frontend_origin(request)
+    callback_uri = settings.resolve_oauth_redirect_uri(
+        default_uri=settings.GOOGLE_REDIRECT_URI,
+        callback_path=f"{settings.API_PREFIX}/auth/google/callback",
+        request=request,
+    )
+    if redirect and _can_bind_oauth_browser_cookie(request, callback_uri):
         bind_token = generate_opaque_token(24)
         try:
             auth_url = await service.initiate_social_login(
                 AuthProvider.GOOGLE,
                 browser_bind_token=bind_token,
                 redirect_to_frontend=effective_frontend_redirect,
+                frontend_origin=frontend_origin,
+                redirect_uri_override=callback_uri,
             )
         except AppException as exc:
             if effective_frontend_redirect:
-                return _frontend_oauth_error_redirect(exc.message, settings)
+                return _frontend_oauth_error_redirect(
+                    exc.message, settings, frontend_origin=frontend_origin, request=request
+                )
             raise
         redirect_resp = RedirectResponse(url=auth_url, status_code=302)
-        _set_oauth_bind_cookie(redirect_resp, bind_token, settings)
+        _set_oauth_bind_cookie(redirect_resp, bind_token, settings, request)
         return redirect_resp
 
     try:
         auth_url = await service.initiate_social_login(
             AuthProvider.GOOGLE,
             redirect_to_frontend=effective_frontend_redirect,
+            frontend_origin=frontend_origin,
+            redirect_uri_override=callback_uri,
         )
     except AppException as exc:
         if redirect and effective_frontend_redirect:
-            return _frontend_oauth_error_redirect(exc.message, settings)
+            return _frontend_oauth_error_redirect(
+                exc.message, settings, frontend_origin=frontend_origin, request=request
+            )
         raise
     if redirect:
         return RedirectResponse(url=auth_url, status_code=302)
@@ -1175,7 +1249,7 @@ async def google_login_start(
         {
             "provider": "google",
             "authorization_url": auth_url,
-            "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+            "redirect_uri": callback_uri,
             "scopes": ["openid", "email", "profile"],
             "instructions": (
                 "Open authorization_url in a browser, complete Google sign-in, then copy the "
@@ -1215,7 +1289,8 @@ async def google_login_callback(
     settings: Settings = Depends(get_settings),
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
-    should_redirect_frontend = redirect_to_frontend or await service.peek_social_login_redirect(state)
+    peeked_redirect, peeked_origin = await service.peek_social_login_context(state)
+    should_redirect_frontend = redirect_to_frontend or peeked_redirect
     try:
         result = await service.handle_social_login_callback(
             provider=AuthProvider.GOOGLE,
@@ -1232,15 +1307,19 @@ async def google_login_callback(
             or bool(error)
             or bool(request.cookies.get(_OAUTH_BIND_COOKIE))
         ):
-            return _frontend_oauth_error_redirect(exc.message, settings)
+            return _frontend_oauth_error_redirect(
+                exc.message, settings, frontend_origin=peeked_origin, request=request
+            )
         raise
 
     if should_redirect_frontend:
-        return _frontend_oauth_success_redirect(service, result, settings)
+        return _frontend_oauth_success_redirect(
+            service, result, settings, frontend_origin=peeked_origin, request=request
+        )
 
     if result.requires_2fa:
-        _clear_oauth_bind_cookie(response, settings)
-        service.clear_auth_cookies(response)
+        _clear_oauth_bind_cookie(response, settings, request)
+        service.clear_auth_cookies(response, request=request)
         return {
             "success": True,
             "requires_2fa": True,
@@ -1252,7 +1331,7 @@ async def google_login_callback(
         }
 
     if not settings.is_production:
-        _clear_oauth_bind_cookie(response, settings)
+        _clear_oauth_bind_cookie(response, settings, request)
         login_code = await service.create_dev_login_code(result)
         return ok_response(
             {
@@ -1265,8 +1344,8 @@ async def google_login_callback(
             request=request,
         )
 
-    _clear_oauth_bind_cookie(response, settings)
-    service.set_auth_cookies(response, result)
+    _clear_oauth_bind_cookie(response, settings, request)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         {
             "is_authenticated": True,
@@ -1298,18 +1377,31 @@ async def google_reauth_start(
 ) -> Any:
     service = AuthService(db, redis_mgr, settings)
     session_id = str(getattr(request.state, "session_id", ""))
-    if redirect and _can_bind_oauth_browser_cookie(request, settings.GOOGLE_REDIRECT_URI):
+    frontend_origin = settings.resolve_frontend_origin(request)
+    callback_uri = settings.resolve_oauth_redirect_uri(
+        default_uri=settings.GOOGLE_REDIRECT_URI,
+        callback_path=f"{settings.API_PREFIX}/auth/google/callback",
+        request=request,
+    )
+    if redirect and _can_bind_oauth_browser_cookie(request, callback_uri):
         bind_token = generate_opaque_token(24)
         auth_url = await service.initiate_google_reauth(
             user=user,
             session_id=session_id,
             browser_bind_token=bind_token,
+            frontend_origin=frontend_origin,
+            redirect_uri_override=callback_uri,
         )
         redirect_resp = RedirectResponse(url=auth_url, status_code=302)
-        _set_oauth_bind_cookie(redirect_resp, bind_token, settings)
+        _set_oauth_bind_cookie(redirect_resp, bind_token, settings, request)
         return redirect_resp
 
-    auth_url = await service.initiate_google_reauth(user=user, session_id=session_id)
+    auth_url = await service.initiate_google_reauth(
+        user=user,
+        session_id=session_id,
+        frontend_origin=frontend_origin,
+        redirect_uri_override=callback_uri,
+    )
     if redirect:
         return RedirectResponse(url=auth_url, status_code=302)
     return ok_response(
@@ -1349,7 +1441,7 @@ async def google_exchange_dev_login_code(
         )
     service = AuthService(db, redis_mgr, settings)
     result = await service.exchange_dev_login_code(payload.login_code)
-    service.set_auth_cookies(response, result)
+    service.set_auth_cookies(response, result, request=request)
     return ok_response(
         result.model_dump(mode="json"),
         message="Socialsphere session tokens issued from login code.",
