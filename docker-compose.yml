@@ -1,0 +1,174 @@
+services:
+  # FastAPI Application Server (connects to existing host MongoDB/Redis by default,
+  # or to optional prod-infra containers when enabled with `--profile prod-infra`)
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialhub-api
+    env_file:
+      - .env
+    environment:
+      MONGODB_URL: ${DOCKER_MONGODB_URL:-mongodb://host.docker.internal:27017}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://host.docker.internal:6379/0}
+      CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://host.docker.internal:6379/1}
+      CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://host.docker.internal:6379/2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1024M
+
+  # Dedicated Celery Publishing Worker (Linux prefork concurrency)
+  worker-publishing:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialhub-worker-publishing
+    command: >
+      celery -A app.workers.celery_app:celery_app worker
+      --loglevel=INFO
+      --queues=publishing
+      --concurrency=4
+      --max-tasks-per-child=500
+    env_file:
+      - .env
+    environment:
+      MONGODB_URL: ${DOCKER_MONGODB_URL:-mongodb://host.docker.internal:27017}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://host.docker.internal:6379/0}
+      CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://host.docker.internal:6379/1}
+      CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://host.docker.internal:6379/2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME || exit 1"]
+      interval: 45s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1024M
+
+  # Dedicated Celery Worker for Email, Media, AI, and Scheduler queues
+  worker-background:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialhub-worker-background
+    command: >
+      celery -A app.workers.celery_app:celery_app worker
+      --loglevel=INFO
+      --queues=email,media,ai,scheduler
+      --concurrency=2
+      --max-tasks-per-child=250
+    env_file:
+      - .env
+    environment:
+      MONGODB_URL: ${DOCKER_MONGODB_URL:-mongodb://host.docker.internal:27017}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://host.docker.internal:6379/0}
+      CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://host.docker.internal:6379/1}
+      CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://host.docker.internal:6379/2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    stop_grace_period: 45s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  # Single Celery Beat Scheduler Instance (runs periodic outbox recovery & scheduled posts)
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialhub-beat
+    command: >
+      celery -A app.workers.celery_app:celery_app beat
+      --loglevel=INFO
+      --schedule=/tmp/celerybeat-schedule
+    env_file:
+      - .env
+    environment:
+      MONGODB_URL: ${DOCKER_MONGODB_URL:-mongodb://host.docker.internal:27017}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://host.docker.internal:6379/0}
+      CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://host.docker.internal:6379/1}
+      CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://host.docker.internal:6379/2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  # Optional isolated production infrastructure (enable explicitly with `--profile prod-infra`)
+  # Uses private internal network without exposing ports to host to avoid conflicts with local DBs.
+  prod-redis:
+    image: redis:7.4-alpine
+    profiles: ["prod-infra"]
+    container_name: socialhub-prod-redis
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-change_this_strong_redis_password}"]
+    volumes:
+      - socialhub_prod_redis_data:/data
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  prod-mongodb:
+    image: mongo:8.0
+    profiles: ["prod-infra"]
+    container_name: socialhub-prod-mongo
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-socialhub_admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-change_this_strong_mongo_password}
+    volumes:
+      - socialhub_prod_mongo_data:/data/db
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  socialhub_prod_redis_data:
+  socialhub_prod_mongo_data:
+

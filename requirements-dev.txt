@@ -1,0 +1,18 @@
+-r requirements.txt
+
+# Development, testing, static analysis, and security auditing
+coverage==7.18.0
+iniconfig==2.3.1
+mypy==2.4.1
+mypy_extensions==1.2.0
+packaging==26.4
+pathspec==1.1.1
+pip-api==0.0.35
+pip-audit==2.10.1
+pip-requirements-parser==32.0.1
+pluggy==1.7.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+ruff==0.17.7
+
