@@ -878,6 +878,7 @@ class PostService:
             keywords=keywords,
             call_to_action=cta,
             post_format=post_format,
+            platform_formats=(payload.platform_formats if payload else None),
         )
 
         # Update draft fields and bump version / clear any prior confirmation
@@ -1104,6 +1105,11 @@ class PostService:
             call_to_action=checked.get("call_to_action"),
             extra_instructions=payload.instructions,
             post_format=post_fmt,
+            platform_formats=(
+                {str(accounts[0]["platform"]): payload.content_type}
+                if payload.content_type and accounts
+                else None
+            ),
         )
 
         existing_by_acct = {str(v["social_account_id"]): v for v in variants}

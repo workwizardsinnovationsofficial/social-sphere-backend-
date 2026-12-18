@@ -139,37 +139,35 @@ async def test_draft_version_conflict_ai_generation_and_preview_validation(
     assert stale_patch.status_code == 409
     assert stale_patch.json()["error"]["code"] == "VERSION_CONFLICT"
 
-    # Mock OpenAI structured generation
-    async def _mock_ai(
+    # Mock Gemini structured batch generation
+    async def _mock_gemini(
         self: Any,
         *,
-        client: Any,
-        platform: SocialPlatform,
-        user_content_parts: list[dict[str, Any]],
-    ) -> tuple[dict[str, Any], dict[str, int]]:
-        if platform == SocialPlatform.INSTAGRAM:
-            return (
-                {
+        platforms: list[SocialPlatform],
+        prompt_text: str,
+        media_items: list[dict[str, Any]],
+    ) -> tuple[dict[SocialPlatform, dict[str, Any]], dict[str, int]]:
+        out: dict[SocialPlatform, dict[str, Any]] = {}
+        for platform in platforms:
+            if platform == SocialPlatform.INSTAGRAM:
+                out[platform] = {
                     "caption": "Meet our eco bottle!",
                     "hashtags": ["eco", "launch"],
                     "alt_text": "Bottle",
-                },
-                {"total_tokens": 50},
-            )
-        if platform == SocialPlatform.X:
-            return ({"text": "Meet our new eco bottle today!"}, {"total_tokens": 40})
-        return (
-            {
-                "title": "Eco Bottle Launch",
-                "description": "Full story about our bottle.",
-                "tags": ["eco"],
-                "privacy_status": "public",
-            },
-            {"total_tokens": 60},
-        )
+                }
+            elif platform == SocialPlatform.X:
+                out[platform] = {"text": "Meet our new eco bottle today!"}
+            else:
+                out[platform] = {
+                    "title": "Eco Bottle Launch",
+                    "description": "Full story about our bottle.",
+                    "tags": ["eco"],
+                    "privacy_status": "public",
+                }
+        return out, {"total_tokens": 150}
 
     with (
-        patch("app.services.ai_service.AIService._call_openai_structured", new=_mock_ai),
+        patch("app.services.ai_service.AIService._call_gemini_batch", new=_mock_gemini),
         patch(
             "app.services.storage_service.R2StorageService.create_presigned_get_url",
             new=AsyncMock(return_value="https://r2.test/signed-media"),
